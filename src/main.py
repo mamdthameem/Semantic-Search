@@ -3,10 +3,12 @@
 import os
 import shutil
 import tempfile
+from contextlib import asynccontextmanager
 
 import uvicorn
-from fastapi import FastAPI, UploadFile, File
+from fastapi import FastAPI, UploadFile, File, Request
 from fastapi.staticfiles import StaticFiles
+from fastapi.responses import StreamingResponse
 
 import pika
 import json
@@ -14,9 +16,26 @@ from vectorize_query import search
 from storage import list_documents, delete_document, upload_pdf
 from vectorize_delete import delete_pdf_vectors
 from database import create_task, list_tasks, delete_task, delete_chunks
-from rag import answer_question
+from rag import RagSession, answer_question, stream_answer
 
-app = FastAPI(title="Semantic PDF Search")
+
+# FastAPI's "lifespan" is how you run setup/teardown code that needs an event
+# loop — you can't just do `rag_session = RagSession(); rag_session.start()`
+# at module level like vectorize_setup.py does for its client, because
+# RagSession.start() is async (it opens an MCP client session) and there's no
+# event loop running yet while Python is still importing this file. lifespan
+# runs after uvicorn has one going: everything before `yield` happens once at
+# startup, everything after happens once at shutdown.
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    rag_session = RagSession()
+    await rag_session.start()
+    app.state.rag_session = rag_session
+    yield
+    await rag_session.stop()
+
+
+app = FastAPI(title="Semantic PDF Search", lifespan=lifespan)
 
 
 @app.post("/upload")
@@ -113,16 +132,37 @@ def search_endpoint(query: str, top_k: int = 3, pdf_id: str | None = None):
 
 
 @app.get("/ask")
-def ask_endpoint(question: str, pdf_id: str | None = None):
-    # RAG endpoint: hands the question to the local LLM, which calls the
-    # search_documents tool to retrieve chunks and writes a grounded answer.
-    # pdf_id (the library selection) scopes the search, same as /search.
-    result = answer_question(question, pdf_id=pdf_id)
+async def ask_endpoint(request: Request, question: str, pdf_id: str | None = None, thread_id: str = "default"):
+    # Blocking JSON version — waits for the full answer, no streaming. Kept
+    # around as the quick curl-able manual-test path (matches how every other
+    # module in this repo has a standalone way to test it in isolation); the
+    # real UI uses /ask/stream below.
+    rag_session: RagSession = request.app.state.rag_session
+    result = await answer_question(rag_session, question, pdf_id=pdf_id, thread_id=thread_id)
     return {
         "question": question,
         "answer": result["answer"],
         "sources": result["sources"],
     }
+
+
+@app.get("/ask/stream")
+async def ask_stream_endpoint(request: Request, question: str, pdf_id: str | None = None, thread_id: str = "default"):
+    # Streaming version, consumed by the frontend's EventSource. Each item
+    # stream_answer yields is {"event": ..., "data": {...}} — SSE's actual
+    # wire format is just two lines of text per message:
+    #   event: <name>\n
+    #   data: <json>\n
+    #   \n                  <- blank line marks the end of one message
+    # EventSource on the browser side parses exactly this format natively,
+    # no library needed on either end.
+    rag_session: RagSession = request.app.state.rag_session
+
+    async def event_generator():
+        async for event in stream_answer(rag_session, question, pdf_id=pdf_id, thread_id=thread_id):
+            yield f"event: {event['event']}\ndata: {json.dumps(event['data'])}\n\n"
+
+    return StreamingResponse(event_generator(), media_type="text/event-stream")
 
 
 # Serve the frontend — path built from this file's own location, so it
